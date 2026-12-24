@@ -1,0 +1,165 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      signed_ipa:
+        description: Build signed IPA (requires Apple certificates and two profiles)
+        type: boolean
+        default: false
+      enable_push:
+        description: Enable APNs (requires Push Notifications in app profile and server support)
+        type: boolean
+        default: false
+      export_method:
+        description: Must match both provisioning profiles
+        type: choice
+        options: [debugging, release-testing, app-store-connect]
+        default: debugging
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build for iOS Simulator
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - run: xcodebuild -version
+      - name: Build simulator app
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/titanex-derived" \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Archive simulator app
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/titanex-derived/Build/Products/Debug-iphonesimulator/TitanexVPN.app" \
+            "$RUNNER_TEMP/TitanexVPN-simulator.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TitanexVPN-simulator
+          path: ${{ runner.temp }}/TitanexVPN-simulator.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  signed:
+    name: Build signed IPA
+    if: ${{ inputs.signed_ipa }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install signing certificate and profiles
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          EXTENSION_PROFILE_BASE64: ${{ secrets.IOS_EXTENSION_PROFILE_BASE64 }}
+          PUSH_ENABLED: ${{ inputs.enable_push }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CERTIFICATE_BASE64" || -z "$CERTIFICATE_PASSWORD" || -z "$PROFILE_BASE64" || -z "$EXTENSION_PROFILE_BASE64" ]]; then
+            echo 'Missing iOS signing secrets. See ios/README.md.' >&2
+            exit 1
+          fi
+          CERT_PATH="$RUNNER_TEMP/titanex-signing.p12"
+          PROFILE_PATH="$RUNNER_TEMP/titanex.mobileprovision"
+          EXT_PATH="$RUNNER_TEMP/titanex-extension.mobileprovision"
+          KEYCHAIN_PATH="$RUNNER_TEMP/titanex-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          printf '%s' "$CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          printf '%s' "$PROFILE_BASE64" | base64 --decode -o "$PROFILE_PATH"
+          printf '%s' "$EXTENSION_PROFILE_BASE64" | base64 --decode -o "$EXT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERTIFICATE_PASSWORD" -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/titanex-profile.plist"
+          security cms -D -i "$EXT_PATH" > "$RUNNER_TEMP/titanex-extension-profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/titanex-profile.plist")
+          TEAM=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/titanex-profile.plist")
+          APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/titanex-profile.plist")
+          BUNDLE_ID="${APP_ID#*.}"
+          EXT_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/titanex-extension-profile.plist")
+          EXT_TEAM=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/titanex-extension-profile.plist")
+          EXT_APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/titanex-extension-profile.plist")
+          APP_ENTITLEMENTS='TitanexVPN/TitanexVPN-NoPush.entitlements'
+          APS_ENV=disabled
+          if [[ "$PUSH_ENABLED" == true ]]; then
+            APS_ENV=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:aps-environment' "$RUNNER_TEMP/titanex-profile.plist" 2>/dev/null || true)
+            if [[ "$APS_ENV" != development && "$APS_ENV" != production ]]; then
+              echo 'Push requires an app provisioning profile with aps-environment.' >&2
+              exit 1
+            fi
+            APP_ENTITLEMENTS='TitanexVPN/TitanexVPN.entitlements'
+          fi
+          if [[ "$APP_ID" != "$TEAM."* || -z "$BUNDLE_ID" || "$BUNDLE_ID" == *'*'* || "$EXT_TEAM" != "$TEAM" || "$EXT_APP_ID" != "$TEAM.$BUNDLE_ID.PacketTunnel" ]]; then
+            echo 'Profiles must have explicit matching bundle IDs and the same Apple team.' >&2
+            exit 1
+          fi
+          for PROFILE in "$RUNNER_TEMP/titanex-profile.plist" "$RUNNER_TEMP/titanex-extension-profile.plist"; do
+            if ! /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.networking.networkextension' "$PROFILE" | grep -q 'packet-tunnel-provider'; then
+              echo 'Both profiles must include the Network Extension packet-tunnel-provider entitlement.' >&2
+              exit 1
+            fi
+          done
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          cp "$EXT_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$EXT_UUID.mobileprovision"
+          {
+            echo "IOS_PROFILE_UUID=$UUID"
+            echo "IOS_EXTENSION_PROFILE_UUID=$EXT_UUID"
+            echo "IOS_TEAM_ID=$TEAM"
+            echo "IOS_BUNDLE_ID=$BUNDLE_ID"
+            echo "IOS_APS_ENVIRONMENT=$APS_ENV"
+            echo "IOS_APP_ENTITLEMENTS=$APP_ENTITLEMENTS"
+          } >> "$GITHUB_ENV"
+          rm -f "$CERT_PATH" "$PROFILE_PATH" "$EXT_PATH"
+      - name: Archive and export IPA
+        env:
+          EXPORT_METHOD: ${{ inputs.export_method }}
+        run: |
+          set -euo pipefail
+          case "$EXPORT_METHOD" in
+            debugging) SIGNING_IDENTITY='Apple Development' ;;
+            release-testing|app-store-connect) SIGNING_IDENTITY='Apple Distribution' ;;
+            *) echo 'Unsupported export method' >&2; exit 1 ;;
+          esac
+          xcodebuild -project ios/TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/TitanexVPN.xcarchive" \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+            APS_ENVIRONMENT="$IOS_APS_ENVIRONMENT" \
+            TITANEX_APP_ENTITLEMENTS="$IOS_APP_ENTITLEMENTS" \
+            TITANEX_BUNDLE_ID="$IOS_BUNDLE_ID" TITANEX_APP_PROFILE="$IOS_PROFILE_UUID" \
+            TITANEX_EXTENSION_PROFILE="$IOS_EXTENSION_PROFILE_UUID" CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" archive
+          OPTIONS="$RUNNER_TEMP/export-options.plist"
+          /usr/libexec/PlistBuddy -c 'Clear dict' "$OPTIONS"
+          /usr/libexec/PlistBuddy -c "Add :method string $EXPORT_METHOD" "$OPTIONS"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $IOS_TEAM_ID" "$OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :signingStyle string manual' "$OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :destination string export' "$OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :provisioningProfiles dict' "$OPTIONS"
+          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$IOS_BUNDLE_ID string $IOS_PROFILE_UUID" "$OPTIONS"
+          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$IOS_BUNDLE_ID.PacketTunnel string $IOS_EXTENSION_PROFILE_UUID" "$OPTIONS"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/TitanexVPN.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$OPTIONS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TitanexVPN-signed-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing materials
+        if: ${{ always() }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/titanex-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/titanex-signing.p12" "$RUNNER_TEMP/titanex.mobileprovision" "$RUNNER_TEMP/titanex-profile.plist" "$RUNNER_TEMP/titanex-extension.mobileprovision" "$RUNNER_TEMP/titanex-extension-profile.plist"
+          if [[ -n "${IOS_PROFILE_UUID:-}" ]]; then rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$IOS_PROFILE_UUID.mobileprovision"; fi
+          if [[ -n "${IOS_EXTENSION_PROFILE_UUID:-}" ]]; then rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$IOS_EXTENSION_PROFILE_UUID.mobileprovision"; fi
