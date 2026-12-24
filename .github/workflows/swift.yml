@@ -23,15 +23,15 @@ permissions:
 jobs:
   simulator:
     name: Build for iOS Simulator
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - run: xcodebuild -version
       - name: Build simulator app
         run: |
           set -euo pipefail
-          xcodebuild -project ios/TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Debug \
+          xcodebuild -project TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/titanex-derived" \
             CODE_SIGNING_ALLOWED=NO build
       - name: Archive simulator app
@@ -50,10 +50,10 @@ jobs:
   signed:
     name: Build signed IPA
     if: ${{ inputs.signed_ipa }}
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - name: Install signing certificate and profiles
         env:
           CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$CERTIFICATE_BASE64" || -z "$CERTIFICATE_PASSWORD" || -z "$PROFILE_BASE64" || -z "$EXTENSION_PROFILE_BASE64" ]]; then
-            echo 'Missing iOS signing secrets. See ios/README.md.' >&2
+            echo 'Missing iOS signing secrets. See README.md.' >&2
             exit 1
           fi
           CERT_PATH="$RUNNER_TEMP/titanex-signing.p12"
@@ -132,7 +132,7 @@ jobs:
             release-testing|app-store-connect) SIGNING_IDENTITY='Apple Distribution' ;;
             *) echo 'Unsupported export method' >&2; exit 1 ;;
           esac
-          xcodebuild -project ios/TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Release \
+          xcodebuild -project TitanexVPN.xcodeproj -scheme TitanexVPN -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/TitanexVPN.xcarchive" \
             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
             APS_ENVIRONMENT="$IOS_APS_ENVIRONMENT" \
